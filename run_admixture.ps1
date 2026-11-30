@@ -22,12 +22,18 @@ $ComponentNames = @(
     "NE Asian"
 )
 
+# Helper: returns clean Win32 or UNC path without PowerShell's FileSystem:: provider prefix
+function Resolve-CleanPath([string]$p) {
+    $resolved = Resolve-Path -LiteralPath $p
+    return ($resolved.ProviderPath -replace '^Microsoft\.PowerShell\.Core\\FileSystem::', '')
+}
+
 # 3. Prompt user to drag and drop their DNA file (or accept optional CLI argument)
 $dnaPath = $null
 if ($args.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($args[0])) {
     $cleanedArg = $args[0].Trim().Trim('"').Trim("'").Trim()
     if (Test-Path -LiteralPath $cleanedArg -PathType Leaf) {
-        $dnaPath = (Resolve-Path -LiteralPath $cleanedArg).Path
+        $dnaPath = Resolve-CleanPath $cleanedArg
     }
 }
 
@@ -38,7 +44,7 @@ while (-not $dnaPath) {
 
     $cleanedPath = $rawInput.Trim().Trim('"').Trim("'").Trim()
     if (Test-Path -LiteralPath $cleanedPath -PathType Leaf) {
-        $dnaPath = (Resolve-Path -LiteralPath $cleanedPath).Path
+        $dnaPath = Resolve-CleanPath $cleanedPath
     } else {
         Write-Host "File not found: $cleanedPath — please try dragging the file again." -ForegroundColor Red
     }
@@ -49,13 +55,13 @@ Write-Host "Selected file: $dnaPath" -ForegroundColor Cyan
 # 4. Download & cache C.bim and C.15.P from GitHub if not already present
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $cacheDir = Join-Path $env:LOCALAPPDATA "AdmixSACache"
-if (-not (Test-Path $cacheDir)) {
+if (-not (Test-Path -LiteralPath $cacheDir)) {
     New-Item -ItemType Directory -Path $cacheDir | Out-Null
 }
 
 function Get-RefFile([string]$fileName) {
     if (Test-Path -LiteralPath $fileName) {
-        return (Resolve-Path -LiteralPath $fileName).Path
+        return (Resolve-CleanPath $fileName)
     }
     $cachedFile = Join-Path $cacheDir $fileName
     if (-not (Test-Path -LiteralPath $cachedFile)) {
