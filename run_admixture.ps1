@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-# 1. Replace YOUR_GITHUB_USERNAME with your GitHub handle
+# 1. GitHub repository raw base URL
 $RepoBaseUrl = "https://raw.githubusercontent.com/ramapithecus29/admixSA/main"
 
 # 2. Component labels in exact column order of C.15.P
@@ -22,7 +22,55 @@ $ComponentNames = @(
     "NE Asian"
 )
 
-# 3. Inline C# engine: whole-PC file finder + multi-format parser (.txt/.csv/.gz/.zip) + SQUAREM EM
+# 3. Prompt user to drag and drop their DNA file (or accept optional CLI argument)
+$dnaPath = $null
+if ($args.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($args[0])) {
+    $cleanedArg = $args[0].Trim().Trim('"').Trim("'").Trim()
+    if (Test-Path -LiteralPath $cleanedArg -PathType Leaf) {
+        $dnaPath = (Resolve-Path -LiteralPath $cleanedArg).Path
+    }
+}
+
+while (-not $dnaPath) {
+    Write-Host ""
+    $rawInput = Read-Host "Drag and drop your DNA file (.txt, .csv, .gz, or .zip) into this window and press Enter"
+    if ([string]::IsNullOrWhiteSpace($rawInput)) { continue }
+
+    $cleanedPath = $rawInput.Trim().Trim('"').Trim("'").Trim()
+    if (Test-Path -LiteralPath $cleanedPath -PathType Leaf) {
+        $dnaPath = (Resolve-Path -LiteralPath $cleanedPath).Path
+    } else {
+        Write-Host "File not found: $cleanedPath — please try dragging the file again." -ForegroundColor Red
+    }
+}
+
+Write-Host "Selected file: $dnaPath" -ForegroundColor Cyan
+
+# 4. Download & cache C.bim and C.15.P from GitHub if not already present
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$cacheDir = Join-Path $env:LOCALAPPDATA "AdmixSACache"
+if (-not (Test-Path $cacheDir)) {
+    New-Item -ItemType Directory -Path $cacheDir | Out-Null
+}
+
+function Get-RefFile([string]$fileName) {
+    if (Test-Path -LiteralPath $fileName) {
+        return (Resolve-Path -LiteralPath $fileName).Path
+    }
+    $cachedFile = Join-Path $cacheDir $fileName
+    if (-not (Test-Path -LiteralPath $cachedFile)) {
+        $url = "$RepoBaseUrl/$fileName"
+        Write-Host "Downloading $fileName from admixSA (cached for future runs)..." -ForegroundColor Yellow
+        $wc = New-Object System.Net.WebClient
+        $wc.DownloadFile($url, $cachedFile)
+    }
+    return $cachedFile
+}
+
+$bimPath = Get-RefFile "C.bim"
+$pPath   = Get-RefFile "C.15.P"
+
+# 5. Inline C# engine: multi-format parser (.txt/.csv/.gz/.zip) + SQUAREM EM projection
 $pipelineCSharp = @"
 using System;
 using System.Collections.Generic;
@@ -45,154 +93,6 @@ public class AdmixturePipeline
         public int Triallelic;
         public bool LineCountMismatch;
         public string DetectedFormat;
-    }
-
-    private static readonly HashSet<string> TargetFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-    {
-        "mydnadata.txt",
-        "mydnadata.csv",
-        "mydnadata.zip",
-        "mydnadata.gz",
-        "mydnadata.txt.gz",
-        "mydnadata.csv.gz",
-        "mydnadata.txt.zip",
-        "mydnadata.csv.zip"
-    };
-
-    private static readonly HashSet<string> SkipRootFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-    {
-        "Windows",
-        "Program Files",
-        "Program Files (x86)",
-        "ProgramData",
-        "$Recycle.Bin",
-        "System Volume Information",
-        "Recovery",
-        "PerfLogs",
-        "MSOCache",
-        "Config.Msi"
-    };
-
-    private static bool IsTargetFile(string filePath)
-    {
-        string name = Path.GetFileName(filePath);
-        return TargetFileNames.Contains(name);
-    }
-
-    private static string CheckDirectoryDirect(string dir)
-    {
-        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return null;
-        try
-        {
-            string best = null;
-            DateTime bestTime = DateTime.MinValue;
-            foreach (string file in Directory.EnumerateFiles(dir))
-            {
-                if (IsTargetFile(file))
-                {
-                    DateTime wt = File.GetLastWriteTimeUtc(file);
-                    if (best == null || wt > bestTime)
-                    {
-                        best = file;
-                        bestTime = wt;
-                    }
-                }
-            }
-            return best;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    public static string FindDnaFileOnPC()
-    {
-        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        string oneDrive = Environment.GetEnvironmentVariable("OneDrive");
-
-        // Phase 1: Instant check of current directory and common user folders (< 50 ms)
-        List<string> priorityDirs = new List<string>
-        {
-            Environment.CurrentDirectory,
-            Path.Combine(userProfile, "Downloads"),
-            Path.Combine(userProfile, "Desktop"),
-            Path.Combine(userProfile, "Documents"),
-            userProfile
-        };
-
-        if (!string.IsNullOrEmpty(oneDrive))
-        {
-            priorityDirs.Add(Path.Combine(oneDrive, "Desktop"));
-            priorityDirs.Add(Path.Combine(oneDrive, "Documents"));
-            priorityDirs.Add(oneDrive);
-        }
-
-        foreach (string pDir in priorityDirs)
-        {
-            string hit = CheckDirectoryDirect(pDir);
-            if (hit != null) return hit;
-        }
-
-        // Phase 2: Fast iterative scan across all Fixed and Removable drives on the PC
-        string bestMatch = null;
-        DateTime bestTime = DateTime.MinValue;
-
-        DriveInfo[] drives = DriveInfo.GetDrives();
-        foreach (DriveInfo drive in drives)
-        {
-            if (!drive.IsReady) continue;
-            if (drive.DriveType != DriveType.Fixed && drive.DriveType != DriveType.Removable) continue;
-
-            Stack<string> stack = new Stack<string>();
-            stack.Push(drive.RootDirectory.FullName);
-
-            while (stack.Count > 0)
-            {
-                string currentDir = stack.Pop();
-
-                try
-                {
-                    foreach (string file in Directory.EnumerateFiles(currentDir))
-                    {
-                        if (IsTargetFile(file))
-                        {
-                            DateTime wt = File.GetLastWriteTimeUtc(file);
-                            if (bestMatch == null || wt > bestTime)
-                            {
-                                bestMatch = file;
-                                bestTime = wt;
-                            }
-                        }
-                    }
-                }
-                catch { }
-
-                try
-                {
-                    bool isDriveRoot = (currentDir.Length <= 3);
-                    foreach (string subDir in Directory.EnumerateDirectories(currentDir))
-                    {
-                        string folderName = Path.GetFileName(subDir);
-                        if (isDriveRoot && SkipRootFolders.Contains(folderName)) continue;
-                        if (folderName.Equals("node_modules", StringComparison.OrdinalIgnoreCase) ||
-                            folderName.Equals(".git", StringComparison.OrdinalIgnoreCase) ||
-                            folderName.Equals("WinSxS", StringComparison.OrdinalIgnoreCase)) continue;
-
-                        try
-                        {
-                            FileAttributes attrs = File.GetAttributes(subDir);
-                            if ((attrs & FileAttributes.ReparsePoint) != 0) continue;
-                            stack.Push(subDir);
-                        }
-                        catch { }
-                    }
-                }
-                catch { }
-            }
-        }
-
-        return bestMatch;
     }
 
     private static string NormalizeChr(string c)
@@ -244,8 +144,7 @@ public class AdmixturePipeline
                 if (entry.FullName.IndexOf("__MACOSX", StringComparison.OrdinalIgnoreCase) >= 0) continue;
 
                 string eLower = entry.Name.ToLowerInvariant();
-                bool isTarget = TargetFileNames.Contains(entry.Name);
-                bool isData = isTarget || eLower.EndsWith(".txt") || eLower.EndsWith(".csv") || eLower.EndsWith(".tsv") || eLower.EndsWith(".gz");
+                bool isData = eLower.EndsWith(".txt") || eLower.EndsWith(".csv") || eLower.EndsWith(".tsv") || eLower.EndsWith(".gz");
 
                 if (bestEntry == null)
                 {
@@ -254,12 +153,9 @@ public class AdmixturePipeline
                 else
                 {
                     string bLower = bestEntry.Name.ToLowerInvariant();
-                    bool bestIsTarget = TargetFileNames.Contains(bestEntry.Name);
-                    bool bestIsData = bestIsTarget || bLower.EndsWith(".txt") || bLower.EndsWith(".csv") || bLower.EndsWith(".tsv") || bLower.EndsWith(".gz");
+                    bool bestIsData = bLower.EndsWith(".txt") || bLower.EndsWith(".csv") || bLower.EndsWith(".tsv") || bLower.EndsWith(".gz");
 
-                    if ((isTarget && !bestIsTarget) ||
-                        (isTarget == bestIsTarget && isData && !bestIsData) ||
-                        (isTarget == bestIsTarget && isData == bestIsData && entry.Length > bestEntry.Length))
+                    if ((isData && !bestIsData) || (isData == bestIsData && entry.Length > bestEntry.Length))
                     {
                         bestEntry = entry;
                     }
@@ -718,52 +614,6 @@ if (-not ([System.Management.Automation.PSTypeName]'AdmixturePipeline').Type) {
     Add-Type -TypeDefinition $pipelineCSharp -ReferencedAssemblies System.IO.Compression, System.IO.Compression.FileSystem
 }
 
-# 4. Locate mydnadata.(txt|csv|gz|zip) anywhere on the PC
-$dnaArg = if ($args.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($args[0])) { $args[0].Trim().Trim('"') } else { $null }
-
-if ($dnaArg -and (Test-Path $dnaArg)) {
-    $dnaPath = (Resolve-Path $dnaArg).Path
-} else {
-    Write-Host "Searching PC for mydnadata (.txt, .csv, .gz, .zip)..." -ForegroundColor Yellow
-    $dnaPath = [AdmixturePipeline]::FindDnaFileOnPC()
-
-    if (-not $dnaPath) {
-        $manual = (Read-Host "Could not find 'mydnadata.*' automatically. Drag and drop your DNA file here and press Enter").Trim().Trim('"')
-        if (-not (Test-Path $manual)) {
-            Write-Error "DNA file not found: $manual"
-            exit 1
-        }
-        $dnaPath = (Resolve-Path $manual).Path
-    }
-}
-
-Write-Host "Using DNA file: $dnaPath" -ForegroundColor Cyan
-
-# 5. Download & cache C.bim and C.15.P from GitHub if not already present
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$cacheDir = Join-Path $env:LOCALAPPDATA "AdmixSACache"
-if (-not (Test-Path $cacheDir)) {
-    New-Item -ItemType Directory -Path $cacheDir | Out-Null
-}
-
-function Get-RefFile([string]$fileName) {
-    if (Test-Path $fileName) {
-        return (Resolve-Path $fileName).Path
-    }
-    $cachedFile = Join-Path $cacheDir $fileName
-    if (-not (Test-Path $cachedFile)) {
-        $url = "$RepoBaseUrl/$fileName"
-        Write-Host "Downloading $fileName from admixSA (cached for future runs)..." -ForegroundColor Yellow
-        $wc = New-Object System.Net.WebClient
-        $wc.DownloadFile($url, $cachedFile)
-    }
-    return $cachedFile
-}
-
-$bimPath = Get-RefFile "C.bim"
-$pPath   = Get-RefFile "C.15.P"
-
-# 6. Run alignment and SQUAREM projection
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $result = [AdmixturePipeline]::Run($bimPath, $pPath, $dnaPath)
 $sw.Stop()
